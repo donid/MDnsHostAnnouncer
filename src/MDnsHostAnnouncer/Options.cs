@@ -18,7 +18,7 @@ internal class Options
 	public int? RepeatSeconds { get; set; }
 
 	[Option('f', "file",
-		HelpText = "YAML file that maps IP addresses to comma separated alias names (instead of AliasHostName).")]
+		HelpText = "YAML file that maps IP addresses, host names or 'interface:<name>' to comma separated alias names (instead of AliasHostName).")]
 	public string? FilePath { get; set; }
 
 	[Usage(ApplicationAlias = "MDnsHostAnnouncer")]

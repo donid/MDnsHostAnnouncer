@@ -4,8 +4,10 @@ namespace MDnsHostAnnouncer;
 // aliases:
 //   "192.168.1.1": "dbsrv, wikisrv"
 //   "192.168.1.50": "mailsrv"
-internal class AliasFile
+//   "nas.fritz.box": "backupsrv"
+//   "interface:Ethernet": "notebook"
+internal class AliasConfigFile
 {
-	// IP address -> comma separated list of alias names
+	// IP address, host name or 'interface:<name>' -> comma separated list of alias names
 	public Dictionary<string, string?>? Aliases { get; set; }
 }

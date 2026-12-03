@@ -1,4 +1,6 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 
@@ -15,10 +17,14 @@ namespace MDnsHostAnnouncer;
 // validation errors are written to the console and result in null
 internal class AliasListBuilder
 {
-	// alias -> IP addresses or host names (an empty list means: IP addresses of the current host)
+	// prefix of a target in the YAML file that names a local network interface, e.g. 'interface:Ethernet'
+	private const string cInterfacePrefix = "interface:";
+
+	// alias -> IP addresses, host names or 'interface:<name>' (an empty list means: IP addresses of the current host)
 	private readonly Dictionary<string, List<string>> _aliases = new(StringComparer.OrdinalIgnoreCase);
-	// host name -> last resolved IPv4 addresses, to report only changes
-	private readonly Dictionary<string, string> _resolvedHostNames = new(StringComparer.OrdinalIgnoreCase);
+
+	// host name / interface target -> last resolved IPv4 addresses, to report only changes
+	private readonly Dictionary<string, string> _resolvedTargets = new(StringComparer.OrdinalIgnoreCase);
 
 	private AliasListBuilder()
 	{
@@ -55,7 +61,7 @@ internal class AliasListBuilder
 
 	public static AliasListBuilder? LoadFromFile(string filePath)
 	{
-		AliasFile? aliasFile;
+		AliasConfigFile? aliasFile;
 		try
 		{
 			IDeserializer deserializer = new DeserializerBuilder()
@@ -63,7 +69,7 @@ internal class AliasListBuilder
 				.WithDuplicateKeyChecking()
 				.Build();
 			using StreamReader reader = new(filePath);
-			aliasFile = deserializer.Deserialize<AliasFile?>(reader);
+			aliasFile = deserializer.Deserialize<AliasConfigFile?>(reader);
 		}
 		catch (IOException ex)
 		{
@@ -90,53 +96,87 @@ internal class AliasListBuilder
 		AliasListBuilder builder = new();
 		foreach ((string targetText, string? aliasList) in aliasFile.Aliases)
 		{
-			string target;
-			IPAddress? ipAddress = ConvertToIpAddress(targetText);
-			if (ipAddress != null)
+			if (!builder.TryAddFileEntry(targetText, aliasList, filePath))
 			{
-				target = ipAddress.ToString();
-			}
-			else if (IsValidTargetHostName(targetText))
-			{
-				target = targetText;
-			}
-			else
-			{
-				Console.WriteLine($"'{targetText}' in file '{filePath}' is neither a valid IPAddress nor a valid host name.");
 				return null;
-			}
-
-			string[] aliasNames = (aliasList ?? string.Empty).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-			if (aliasNames.Length == 0)
-			{
-				Console.WriteLine($"'{targetText}' in file '{filePath}' has no alias.");
-				return null;
-			}
-
-			foreach (string alias in aliasNames)
-			{
-				if (!IsValidHostName(alias))
-				{
-					Console.WriteLine($"AliasHostName ({alias}) in file '{filePath}' is not valid ( use 2-63 chars: a-z, A-Z, 0-9 or '-' )");
-					return null;
-				}
-
-				// an alias may be listed for more than one IP address / host name
-				if (!builder._aliases.TryGetValue(alias, out List<string>? targets))
-				{
-					targets = [];
-					builder._aliases.Add(alias, targets);
-				}
-				// do not add target twice
-				if (!targets.Contains(target, StringComparer.OrdinalIgnoreCase))
-				{
-					targets.Add(target);
-				}
 			}
 		}
 
 		builder.PrintAliases();
 		return builder;
+	}
+
+	// adds one entry of the YAML file: target -> comma separated list of alias names
+	// returns false (after writing the reason to the console), if the entry is not valid
+	private bool TryAddFileEntry(string targetText, string? aliasList, string filePath)
+	{
+		string? target = ParseFileTarget(targetText, filePath);
+		if (target == null)
+		{
+			return false;
+		}
+
+		string[] aliasNames = (aliasList ?? string.Empty).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+		if (aliasNames.Length == 0)
+		{
+			Console.WriteLine($"'{targetText}' in file '{filePath}' has no alias.");
+			return false;
+		}
+
+		foreach (string alias in aliasNames)
+		{
+			if (!IsValidHostName(alias))
+			{
+				Console.WriteLine($"AliasHostName ({alias}) in file '{filePath}' is not valid ( use 2-63 chars: a-z, A-Z, 0-9 or '-' )");
+				return false;
+			}
+
+			// an alias may be listed for more than one IP address / host name / interface
+			if (!_aliases.TryGetValue(alias, out List<string>? targets))
+			{
+				targets = [];
+				_aliases.Add(alias, targets);
+			}
+			// do not add target twice
+			if (!targets.Contains(target, StringComparer.OrdinalIgnoreCase))
+			{
+				targets.Add(target);
+			}
+		}
+		return true;
+	}
+
+	// converts a target of the YAML file to its stored form: 'interface:<name>', normalized IP address or host name
+	// returns null (after writing the reason to the console), if the target is not valid
+	private static string? ParseFileTarget(string targetText, string filePath)
+	{
+		if (TryGetInterfaceName(targetText, out string? interfaceName))
+		{
+			if (interfaceName.Length == 0)
+			{
+				Console.WriteLine($"'{targetText}' in file '{filePath}' has no network interface name after '{cInterfacePrefix}'.");
+				return null;
+			}
+			if (FindNetworkInterface(interfaceName) == null)
+			{
+				// not an error: the interface may appear later, e.g. a USB adapter
+				Console.WriteLine($"Warning: network interface '{interfaceName}' does not exist (yet).");
+			}
+			return cInterfacePrefix + interfaceName;
+		}
+
+		if (ConvertToIpAddress(targetText) is IPAddress ipAddress)
+		{
+			return ipAddress.ToString();
+		}
+
+		if (IsValidTargetHostName(targetText))
+		{
+			return targetText;
+		}
+
+		Console.WriteLine($"'{targetText}' in file '{filePath}' is neither a valid IPAddress, nor '{cInterfacePrefix}<name>', nor a valid host name.");
+		return null;
 	}
 
 	// creates one profile per alias, ready to be announced - host names are resolved to IPv4 addresses on each call
@@ -173,8 +213,12 @@ internal class AliasListBuilder
 
 	private async Task<IPAddress[]> ResolveTargetAsync(string target, CancellationToken cancellationToken)
 	{
-		IPAddress? ipAddress = ConvertToIpAddress(target);
-		if (ipAddress != null)
+		if (TryGetInterfaceName(target, out string? interfaceName))
+		{
+			return ResolveInterface(target, interfaceName);
+		}
+
+		if (ConvertToIpAddress(target) is IPAddress ipAddress)
 		{
 			return [ipAddress];
 		}
@@ -196,13 +240,69 @@ internal class AliasListBuilder
 			return [];
 		}
 
-		string resolvedText = string.Join(", ", resolvedAddresses.Select(address => address.ToString()).Order());
-		if (!_resolvedHostNames.TryGetValue(target, out string? previousText) || previousText != resolvedText)
-		{
-			Console.WriteLine($"Host name '{target}' resolved to {resolvedText}");
-			_resolvedHostNames[target] = resolvedText;
-		}
+		ReportResolvedAddresses(target, $"Host name '{target}'", resolvedAddresses);
 		return resolvedAddresses;
+	}
+
+	// IPv4 and link-local IPv6 addresses currently assigned to a local network interface - read on each call, because they may change
+	private IPAddress[] ResolveInterface(string target, string interfaceName)
+	{
+		NetworkInterface? networkInterface = FindNetworkInterface(interfaceName);
+		if (networkInterface == null)
+		{
+			Console.WriteLine($"Network interface '{interfaceName}' does not exist.");
+			_resolvedTargets.Remove(target);
+			return [];
+		}
+		if (networkInterface.OperationalStatus != OperationalStatus.Up)
+		{
+			Console.WriteLine($"Network interface '{interfaceName}' is not up ({networkInterface.OperationalStatus}).");
+			_resolvedTargets.Remove(target);
+			return [];
+		}
+
+		// IPv4 addresses (A records) and link-local IPv6 addresses (AAAA records)
+		IPAddress[] addresses = networkInterface.GetIPProperties().UnicastAddresses
+			.Select(unicastAddress => unicastAddress.Address)
+			.Where(address => address.AddressFamily == AddressFamily.InterNetwork || address.IsIPv6LinkLocal)
+			.ToArray();
+		if (addresses.Length == 0)
+		{
+			Console.WriteLine($"Network interface '{interfaceName}' has neither an IPv4 nor a link-local IPv6 address.");
+			_resolvedTargets.Remove(target);
+			return [];
+		}
+
+		ReportResolvedAddresses(target, $"Network interface '{interfaceName}'", addresses);
+		return addresses;
+	}
+
+	private void ReportResolvedAddresses(string target, string description, IPAddress[] addresses)
+	{
+		string resolvedText = string.Join(", ", addresses.Select(address => address.ToString()).Order());
+		if (!_resolvedTargets.TryGetValue(target, out string? previousText) || previousText != resolvedText)
+		{
+			Console.WriteLine($"{description} resolved to {resolvedText}");
+			_resolvedTargets[target] = resolvedText;
+		}
+	}
+
+	// matches the interface name as shown by the OS, e.g. 'Ethernet' or 'Wi-Fi' on Windows, 'eth0' on Linux
+	private static NetworkInterface? FindNetworkInterface(string interfaceName)
+	{
+		return NetworkInterface.GetAllNetworkInterfaces()
+			.FirstOrDefault(networkInterface => string.Equals(networkInterface.Name, interfaceName, StringComparison.OrdinalIgnoreCase));
+	}
+
+	private static bool TryGetInterfaceName(string target, [NotNullWhen(true)] out string? interfaceName)
+	{
+		if (target.StartsWith(cInterfacePrefix, StringComparison.OrdinalIgnoreCase))
+		{
+			interfaceName = target[cInterfacePrefix.Length..].Trim();
+			return true;
+		}
+		interfaceName = null;
+		return false;
 	}
 
 	private void PrintAliases()
@@ -212,7 +312,7 @@ internal class AliasListBuilder
 			Console.WriteLine($"Creating alias: '{alias}'");
 			if (targets.Any())
 			{
-				Console.WriteLine($" for IP(s) / host name(s)");
+				Console.WriteLine($" for IP(s) / host name(s) / interface(s)");
 				foreach (string target in targets)
 				{
 					Console.WriteLine("  " + target);
